@@ -270,9 +270,11 @@ function render() {
     state.park = "epcot";
   }
   applyTheme();
+  if (document.body.dataset.tab !== state.tab) document.body.dataset.fab = "";
   document.body.dataset.tab = state.tab;
   document.body.dataset.park = state.park;
   document.body.dataset.drawer = state.drawer;
+  document.body.dataset.filters = state.filtersOpen ? "open" : "";
   renderHeader();
   // The map for the current park is always kept built (the list and "closest to me" use it too).
   const sig = [state.park, D().menu.checkedAt, D().menu.yearRoundCheckedAt, D().menu.parks?.[state.park]?.checkedAt].join("|");
@@ -482,10 +484,15 @@ function buildMap() {
     const mask = el("mask", { id: "landMask", maskUnits: "userSpaceOnUse", ...cover }, defs);
     el("path", { d: M.park, fill: "#fff" }, mask);
     if (M.water) el("path", { d: M.water, fill: "#000", "fill-rule": "evenodd" }, mask);
-    defs.insertAdjacentHTML("beforeend", `<filter id="tintBlur" x="-5%" y="-5%" width="110%" height="110%"><feGaussianBlur stdDeviation="5"/></filter>`);
+    // Soft edges come from two wide, faint strokes instead of a blur filter (much cheaper on phones).
     const tint = el("g", { class: "land-tint", mask: "url(#landMask)" }, world);
-    const soft = el("g", { filter: "url(#tintBlur)" }, tint);
-    landTintPaths(regions, P, TINT_R[state.park] || 110).forEach((d, i) => d && el("path", { d, fill: regions[i].tint, stroke: regions[i].tint, "stroke-width": 2 }, soft));
+    landTintPaths(regions, P, TINT_R[state.park] || 110).forEach((d, i) => {
+      if (!d) return;
+      const c = regions[i].tint;
+      el("path", { d, fill: "none", stroke: c, "stroke-width": 22, "stroke-opacity": .28 }, tint);
+      el("path", { d, fill: "none", stroke: c, "stroke-width": 10, "stroke-opacity": .45 }, tint);
+      el("path", { d, fill: c, stroke: c, "stroke-width": 2 }, tint);
+    });
   }
   // Buildings with a soft drop shadow; rides/shows get a warmer roof.
   const bshadow = [M.bld, M.attr, M.glass].filter(Boolean).join("");
@@ -816,10 +823,14 @@ function glide(vx, vy) {
   anim = requestAnimationFrame(step);
 }
 
+// Landscape phones show the drawer as a side panel on the left instead of a sheet at the bottom.
+const sidePanel = () => matchMedia("(max-height: 480px) and (orientation: landscape)").matches;
 function computeFit() {
   const { W, H } = stageSize, b = geo.bounds;
-  const top = 118, bottom = 138; // header + filter bar, drawer peek
-  const left = 22, right = 56;   // clear of the zoom tools
+  const side = sidePanel(), dr = $("#drawer");
+  // keep the park clear of the header + filter bar, the drawer and the zoom tools
+  const top = side ? 64 : 118, bottom = side ? 14 : (state.drawer === "peek" ? dr.offsetHeight : 128) + 10;
+  const left = side ? dr.offsetWidth + 14 : 22, right = 56;
   const usableH = Math.max(200, H - top - bottom), usableW = Math.max(200, W - left - right);
   const k = Math.min(usableW / (b.x1 - b.x0), usableH / (b.y1 - b.y0)); // px per meter
   const cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2;
@@ -941,7 +952,10 @@ function selectSpot(id) {
   // (a bar or stand zooms in far enough for its neighbors' pins to show too)
   const p = geo.pts[id], { W, H } = stageSize;
   const w = Math.min(view.w, fitVB.w / (anchorOf(id)?.kind === "venue" ? VENUE_ZOOM * 1.15 : 1.5)), h = w * H / W;
-  flyTo({ x: p.x - w / 2, y: p.y - 0.26 * h, w }, 420);
+  if (sidePanel()) {
+    const cx = ($("#drawer").offsetWidth + W) / 2 / W;   // middle of the map beside the panel
+    flyTo({ x: p.x - cx * w, y: p.y - 0.5 * h, w }, 420);
+  } else flyTo({ x: p.x - w / 2, y: p.y - 0.26 * h, w }, 420);
 }
 
 // ── Filters (collapsible; shared by the map and the menu list) ────────────
@@ -970,6 +984,7 @@ function filterPanel() {
 }
 function setFiltersOpen(open) {
   state.filtersOpen = open;
+  document.body.dataset.filters = open ? "open" : "";
   ls.set(LS.fopen, open);
   document.querySelectorAll(".filterbar").forEach((b) => { b.dataset.open = open; b.querySelector("[data-ftoggle]")?.setAttribute("aria-expanded", open); });
   document.querySelectorAll(".filter-panel").forEach((p) => { p.hidden = !open; });
@@ -1004,7 +1019,8 @@ function renderDrawer() {
         ${top ? `<button class="peek-card" data-jump="${esc(top.d.anchor)}">${icon("star")}<span><b>${top.r.toFixed(1)} family pick</b>${esc(top.d.name)}</span></button>` : ""}
         <button class="peek-card" data-tabjump="list">${icon("walk")}<span><b>${state.park === "epcot" ? "Walk the loop" : "Walk the park"}</b>drinks in walking order</span></button>
         <button class="peek-card" data-parks>${icon("map")}<span><b>Other parks</b>${esc(parkList().filter((p) => p.id !== state.park).map((p) => p.short).join(" · "))}</span></button>
-      </div>`;
+      </div>
+      ${exploreListHTML()}`;
     return;
   }
   const a = anchorOf(state.sel);
@@ -1025,6 +1041,18 @@ function renderDrawer() {
     </div>` : ""}
     <div id="spotList">${spotListHTML(booths, hidden)}</div>
     <button class="btn block log-here" data-log-here>${icon("plus")}Had something not listed here?</button>`;
+}
+// Pull the explore drawer up (or turn the phone sideways) for every land / pavilion with its drink count.
+function exploreListHTML() {
+  const S = spots();
+  const big = state.park === "epcot" ? (id) => S[id] : (id) => anchorOf(id)?.kind === "land" && S[id];
+  const ids = walkOrder().filter(big).concat(Object.keys(S).filter((id) => big(id) && !walkOrder().includes(id)));
+  if (!ids.length) return "";
+  return `<p class="group-label explore-label">${icon("pin")}${state.park === "epcot" ? "Every stop" : "Every land"}</p>
+    <div class="explore-list">${ids.map((id) => {
+      const s = S[id], a = anchorOf(id);
+      return `<button class="explore-row" data-jump="${esc(id)}" ${landStyle(id)}>${spotArt(id, s.vis.length ? s.vis : s.all)}<span><b>${esc(a.short || a.name)}</b><small>${s.vis.length} drink${s.vis.length === 1 ? "" : "s"}${walkMins(id) ? ` · ~${walkMins(id)} min` : ""}</small></span>${icon("chevron", "go")}</button>`;
+    }).join("")}</div>`;
 }
 function spotBooths(list) {
   const booths = [];
@@ -1967,7 +1995,51 @@ document.addEventListener("toggle", (ev) => { if (ev.target.classList?.contains(
 document.addEventListener("change", (ev) => { if (ev.target.id === "sort") { state.filters.sort = ev.target.value; render(); } });
 document.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && !$("#sheet").hidden && !sheetIsSticky()) closeSheet(); });
 
-$("#drawerGrip").onclick = () => { state.drawer = state.drawer === "full" ? (state.sel ? "half" : "peek") : state.drawer === "half" ? "full" : "half"; render(); };
+$("#drawerGrip").onclick = () => {
+  if (drawerDragged) { drawerDragged = false; return; }
+  state.drawer = state.drawer === "full" ? (state.sel ? "half" : "peek") : state.drawer === "half" ? "full" : "half"; render();
+};
+// Drag the drawer by its handle or header: it follows your finger, then settles on the nearest size.
+let drawerDragged = false;
+(() => {
+  const dr = $("#drawer");
+  let drag = null;
+  dr.addEventListener("pointerdown", (e) => {
+    if (!e.target.closest(".drawer-grip, .spot-head") || e.target.closest(".spot-head button")) return;
+    drag = { id: e.pointerId, y: e.clientY, h: dr.getBoundingClientRect().height, moved: false };
+  });
+  dr.addEventListener("pointermove", (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const dy = e.clientY - drag.y;
+    if (!drag.moved && Math.abs(dy) < 6) return;
+    if (!drag.moved) { drag.moved = true; dr.setPointerCapture(e.pointerId); document.body.dataset.dragging = "1"; }
+    const max = $("#mapView").getBoundingClientRect().height - 8;
+    dr.style.height = `${Math.max(90, Math.min(max, drag.h - dy))}px`;
+  });
+  const end = (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const moved = drag.moved; drag = null;
+    delete document.body.dataset.dragging;
+    if (!moved) return;
+    drawerDragged = true; setTimeout(() => (drawerDragged = false), 400);
+    const h = dr.getBoundingClientRect().height, max = $("#mapView").getBoundingClientRect().height;
+    const f = h / max;
+    dr.style.height = "";
+    state.drawer = f > .72 ? "full" : f > .3 || state.sel ? "half" : "peek";
+    if (f < .2 && state.sel) { state.sel = null; state.drawer = "peek"; }   // flick it down to close a spot
+    render();
+  };
+  dr.addEventListener("pointerup", end);
+  dr.addEventListener("pointercancel", end);
+})();
+// Lists: the add button slides away while scrolling down and comes back on the way up.
+let lastScrollY = 0;
+addEventListener("scroll", () => {
+  const y = scrollY;
+  if (Math.abs(y - lastScrollY) < 8) return;
+  document.body.dataset.fab = y > lastScrollY && y > 120 ? "away" : "";
+  lastScrollY = y;
+}, { passive: true });
 $("#meBtn").onclick = joinSheet;
 $("#festBtn").onclick = () => D() && infoSheet();
 $("#parkBtn").onclick = () => D() && parksSheet();

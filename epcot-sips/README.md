@@ -9,7 +9,7 @@ A phone app for the whole family, built around live maps of the Walt Disney Worl
   - **Land colors:** every land has its own look: a soft ground color on the map (Fantasyland pink, Tomorrowland blue, Frontierland desert orange…) plus a matching name plate, pins and drawer accent. EPCOT's four neighborhoods get the same treatment.
   - **Finding a drink:** busy lands and restaurants get a search box and a chip for each bar or stand in the drawer, so you can narrow 100+ drinks to the one you want.
   - **Day and night:** the map follows the real sun over the park. It turns golden around sunrise and sunset, and after dark the walkway lamps, pavilions and Spaceship Earth light up. Add `?sky=21:30` to the URL to preview any time of day.
-  - **Moving around:** pinch to zoom, drag to pan. Tap a pavilion to open a drawer with its drinks.
+  - **Moving around:** pinch to zoom, drag to pan. Tap a pavilion to open a drawer with its drinks. Drag the drawer's handle up for a list of every land or pavilion; flick it down to close. Turn your phone sideways and the drawer becomes a side panel next to the map.
   - **Your location:** the locate button shows a blue "you are here" dot and walking times.
   - **Filters:** a collapsible panel. Turn the festival and year-round drinks on or off. Filter by cocktails, frozen, beer, wine, kid-friendly, coffee, open now, new this week, haven't tried, or your wishlist.
 - **List view.** Shows the same drinks in walking order around the park. You can also sort by closest to you, cheapest, or family favorites.
