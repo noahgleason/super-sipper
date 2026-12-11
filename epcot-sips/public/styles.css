@@ -660,3 +660,7 @@ body[data-filters="open"] .map-ui { z-index: 12; }
   .compass, .scale { display: none; }
   body[data-tab="map"] .fab, body[data-tab="map"][data-drawer] .fab { display: grid; right: 62px; bottom: calc(var(--tabbar) + env(safe-area-inset-bottom) + 12px); }
 }
+
+/* Settings: how to change the menu */
+.how-update { background: var(--surface-2); border: 1px solid var(--line); border-left: 4px solid var(--accent-2); border-radius: var(--r); padding: 10px 12px; font-size: .88rem; line-height: 1.45; margin: 4px 0 12px; }
+.how-update b { display: block; margin-bottom: 2px; }

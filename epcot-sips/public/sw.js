@@ -1,6 +1,6 @@
 // Minimal service worker: keeps the app shell available when park Wi-Fi is spotty.
 // API calls always go to the network (the app falls back to its own cached copy).
-const CACHE = "epcot-sips-v17";
+const CACHE = "epcot-sips-v19";
 const SHELL = ["/", "/index.html", "/styles.css", "/app.js", "/icons.js", "/maps/epcot.js", "/maps/mk.js", "/maps/hs.js", "/maps/ak.js", "/maps/tl.js", "/maps/bb.js", "/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", (e) => {

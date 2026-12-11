@@ -18,7 +18,7 @@ const TYPE_GROUPS = [
 ];
 const ONLY = [["all", "Anything", null], ["open", "Open now", "clock"], ["new", "New this week", "sparkle"], ["untried", "Haven't tried", "check"], ["want", "Wishlist", "heart"]];
 const typeChip = (t) => `${icon(TYPE_ICON[t] || "glass")}${TYPE_LABEL[t] || t}`;
-const LS = { me: "sips.me", code: "sips.code", rcode: "sips.refreshCode", cache: "sips.cache2", tab: "sips.tab", fopen: "sips.filtersOpen", park: "sips.park" };
+const LS = { me: "sips.me", group: "sips.group", rcode: "sips.refreshCode", cache: "sips.cache2", tab: "sips.tab", fopen: "sips.filtersOpen", park: "sips.park" };
 
 // EPCOT's walking order, used by the List ("walk the loop") and to order spots. The other parks
 // bring their own (D().parks[id].walk).
@@ -40,7 +40,7 @@ const ls = {
 const state = {
   data: null,
   me: ls.get(LS.me),
-  code: ls.get(LS.code, ""),
+  group: ls.get(LS.group),   // { id, name, token } — whose check-ins this phone sees
   tab: ls.get(LS.tab, "map"),
   park: ls.get(LS.park, "epcot"),  // which park the map and menu show (EPCOT by default)
   offline: false,
@@ -58,11 +58,11 @@ const state = {
 async function api(path, { method = "GET", body, headers = {} } = {}) {
   const res = await fetch(`/api/${path}`, {
     method,
-    headers: { "content-type": "application/json", "x-family-code": state.code || "", ...headers },
+    headers: { "content-type": "application/json", "x-group-token": state.group?.token || "", ...headers },
     body: body ? JSON.stringify(body) : undefined,
   });
   const out = await res.json().catch(() => ({}));
-  if (res.status === 401) { askForCode(); throw new Error(out.error || "Family code needed"); }
+  if (res.status === 401) { setGroup(null); groupSheet(); throw new Error(out.error || "Join or create a group first"); }
   if (!res.ok) { const e = new Error(out.error || out.why || `Request failed (${res.status})`); e.body = out; throw e; }
   return out;
 }
@@ -71,6 +71,8 @@ let mapBuiltFor = null;
 async function load({ quiet = false } = {}) {
   try {
     const data = await api("state");
+    // Signed in on this phone but the server doesn't know the group any more (password changed): sign out.
+    if (state.group && !data.group) { setGroup(null); setTimeout(groupSheet, 0); }
     state.data = data;
     state.offline = false;
     state.fresh = true;
@@ -84,6 +86,8 @@ async function load({ quiet = false } = {}) {
       return;
     }
   }
+  // Don't rebuild the map under someone's fingers; commit() applies it once the map is still.
+  if (quiet && state.tab === "map" && mapBusy()) { pendingRender = true; return; }
   render();
 }
 
@@ -659,6 +663,7 @@ function renderMarkers() {
   }
   if (state.me_pos) html += `<div class="me" data-kind="me" data-wx="${state.me_pos.x.toFixed(1)}" data-wy="${state.me_pos.y.toFixed(1)}" data-ox="12" data-oy="12"><span class="me-pulse"></span><span class="me-dot"></span></div>`;
   ov.innerHTML = html;
+  markersW = view.w;
   overlayItems.length = 0;
   for (const el of ov.children) {
     const d = el.dataset;
@@ -670,23 +675,27 @@ function renderMarkers() {
 const renderMe = () => renderMarkers();
 
 // Land and building names give way to drink markers when they'd overlap.
+// All boxes are measured first and every visibility change is written after, so the browser lays
+// the page out once instead of once per label.
 function hideCrowdedLabels() {
-  const boxes = [...document.querySelectorAll("#overlay .marker .hit")].map((m) => m.getBoundingClientRect());
+  const ov = $("#overlay");
+  if (!ov) return;
   const hit = (a, b) => a.left < b.right - 4 && a.right > b.left + 4 && a.top < b.bottom - 4 && a.bottom > b.top + 4;
-  document.querySelectorAll("#overlay .mlabel:not(.water) span").forEach((t) => {
-    t.style.visibility = boxes.some((b) => hit(t.getBoundingClientRect(), b)) ? "hidden" : "";
-  });
+  const boxes = [...ov.querySelectorAll(".marker .hit")].map((m) => m.getBoundingClientRect());
+  const labels = [...ov.querySelectorAll(".mlabel:not(.water) span")].map((t) => ({ t, r: t.getBoundingClientRect() }));
+  const placed = [...ov.querySelectorAll(".plate-bg")].map((p) => p.getBoundingClientRect());
   // Booth names under pins: the spot with the most drinks keeps its name when two would collide.
-  const placed = [...document.querySelectorAll("#overlay .plate-bg")].map((p) => p.getBoundingClientRect());
-  const names = [...document.querySelectorAll("#overlay .booth-t")]
-    .map((t) => ({ t, n: +(t.closest(".marker").querySelector(".tag-t")?.textContent || 0), sel: t.closest(".marker").classList.contains("sel") }))
+  const names = [...ov.querySelectorAll(".booth-t")]
+    .map((t) => { const m = t.closest(".marker"); return { t, r: t.getBoundingClientRect(), n: +(m.querySelector(".tag-t")?.textContent || 0), sel: m.classList.contains("sel") }; })
     .sort((a, b) => b.sel - a.sel || b.n - a.n);
-  for (const { t } of names) {
-    const r = t.getBoundingClientRect();
+  const hide = new Map();
+  for (const { t, r } of labels) hide.set(t, boxes.some((b) => hit(r, b)));
+  for (const { t, r } of names) {
     const clash = placed.some((b) => hit(r, b));
-    t.style.visibility = clash ? "hidden" : "";
+    hide.set(t, clash);
     if (!clash) placed.push(r);
   }
+  for (const [t, h] of hide) { const v = h ? "hidden" : ""; if (t.style.visibility !== v) t.style.visibility = v; }
 }
 
 function typeIcon(ds) {
@@ -777,17 +786,30 @@ function placeOverlay() {
     it.el.style.transform = `translate3d(${sx.toFixed(1)}px,${sy.toFixed(1)}px,0)${g !== 1 ? ` scale(${g.toFixed(3)})` : ""}`;
   }
 }
-// Re-draw the SVG crisply at the settled position.
+// Re-draw the SVG crisply at the settled position. After a plain drag (same zoom) the map is
+// already sharp and the markers are already in place, so nothing is re-drawn unless the map has
+// slid more than a screen away from where it was last drawn.
+let markersW = null, pendingRender = false;
 function commit() {
   clearTimeout(commitT);
   if (!view) return;
-  vb = { ...view };
-  const svg = $("#map");
-  svg.setAttribute("viewBox", `${vb.x} ${vb.y} ${vb.w} ${vb.h}`);
-  svg.style.transform = "";
-  renderMarkers();
+  const sameZoom = vb && Math.abs(view.w - vb.w) < 1e-6 * vb.w;
+  const k = stageSize.W / view.w;
+  const near = vb && Math.abs(vb.x - view.x) * k < stageSize.W && Math.abs(vb.y - view.y) * k < stageSize.H;
+  if (!(sameZoom && near)) {
+    vb = { ...view };
+    const svg = $("#map");
+    svg.setAttribute("viewBox", `${vb.x} ${vb.y} ${vb.w} ${vb.h}`);
+    svg.style.transform = "";
+  }
+  // A refresh that arrived mid-gesture was held back; apply it now that the map is still.
+  if (pendingRender) { pendingRender = false; render(); return; }
+  if (markersW !== view.w) renderMarkers(); else placeOverlay();
 }
-const commitSoon = (ms = 160) => { clearTimeout(commitT); commitT = setTimeout(commit, ms); };
+// True while a finger is down, the wheel is turning or the map is gliding.
+let touching = false, wheelBusy = false;
+const mapBusy = () => touching || wheelBusy || !!anim;
+const commitSoon = (ms = 200) => { clearTimeout(commitT); commitT = setTimeout(() => { wheelBusy = false; commit(); }, ms); };
 function stopAnim() { if (anim) { cancelAnimationFrame(anim); anim = null; } }
 
 function flyTo(target, ms = 340) {
@@ -863,16 +885,23 @@ function initPanZoom() {
     if (ps.length >= 2) {
       g.mid0 = { x: (ps[0].x + ps[1].x) / 2, y: (ps[0].y + ps[1].y) / 2 };
       g.d0 = Math.max(10, Math.hypot(ps[0].x - ps[1].x, ps[0].y - ps[1].y));
+      g.zoomDrag = false;
     } else g.p0 = { ...ps[0] };
     g.samples = [];
   };
 
   stage.addEventListener("pointerdown", (e) => {
     if (e.button > 0) return;
-    stopAnim(); clearTimeout(commitT);
+    stopAnim(); clearTimeout(commitT); wheelGoal = null;
+    touching = true;
     stage.setPointerCapture(e.pointerId);
     pts.set(e.pointerId, local(e));
-    if (pts.size === 1) g = { moved: 0, pinched: false, start: local(e), marker: e.target.closest?.(".marker")?.dataset.anchor || null };
+    if (pts.size === 1) {
+      const p = local(e);
+      // Second tap of a double-tap: hold and drag up or down to zoom with one finger.
+      const zoomDrag = e.pointerType === "touch" && e.timeStamp - lastTap.t < 300 && Math.hypot(p.x - lastTap.x, p.y - lastTap.y) < 30;
+      g = { moved: 0, pinched: false, start: p, zoomDrag, marker: zoomDrag ? null : e.target.closest?.(".marker")?.dataset.anchor || null };
+    }
     if (pts.size === 2) g.pinched = true;
     rebase();
   });
@@ -893,6 +922,11 @@ function initPanZoom() {
       const p = ps[0];
       g.moved = Math.max(g.moved, Math.hypot(p.x - g.start.x, p.y - g.start.y));
       if (g.moved < 4 && !g.pinched) return;   // don't twitch on a tap
+      if (g.zoomDrag) {   // drag down zooms in, up zooms out, around where the finger went down
+        view = zoomAbout(g.view0, g.start.x, g.start.y, Math.exp((p.y - g.p0.y) * 0.012));
+        requestDraw();
+        return;
+      }
       const m = g.view0.w / W;
       view = clampView({ x: g.view0.x - (p.x - g.p0.x) * m, y: g.view0.y - (p.y - g.p0.y) * m, w: g.view0.w });
       g.samples.push({ x: p.x, y: p.y, t: e.timeStamp });
@@ -904,6 +938,7 @@ function initPanZoom() {
     if (!pts.has(e.pointerId)) return;
     pts.delete(e.pointerId);
     if (pts.size) { rebase(); return; }
+    touching = false;
     const gest = g; g = null;
     if (!gest) return;
     const p = local(e);
@@ -918,7 +953,7 @@ function initPanZoom() {
     }
     const s = gest.samples || [];
     const a = s[0], b = s[s.length - 1];
-    if (!gest.pinched && a && b && b.t - a.t > 8 && e.timeStamp - b.t < 60) {
+    if (!gest.pinched && !gest.zoomDrag && a && b && b.t - a.t > 8 && e.timeStamp - b.t < 60) {
       const vx = (b.x - a.x) / (b.t - a.t), vy = (b.y - a.y) / (b.t - a.t);
       if (Math.hypot(vx, vy) > 0.25) return glide(Math.max(-4, Math.min(4, vx)), Math.max(-4, Math.min(4, vy)));
     }
@@ -929,16 +964,41 @@ function initPanZoom() {
   // Mouse wheel zooms; trackpad pinch zooms; two-finger trackpad scroll pans.
   stage.addEventListener("wheel", (e) => {
     e.preventDefault();
-    stopAnim();
     const p = local(e);
     const px = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? stageSize.H : 1;
     const mouseWheel = e.deltaMode !== 0 || (e.deltaX === 0 && Math.abs(e.deltaY) >= 50 && Number.isInteger(e.deltaY));
-    if (e.ctrlKey || mouseWheel) view = zoomAbout(view, p.x, p.y, Math.exp(-e.deltaY * px * (e.ctrlKey ? 0.01 : 0.002)));
+    if (mouseWheel && !e.ctrlKey) {
+      // A mouse wheel moves in notches: ease toward the new zoom instead of jumping.
+      const base = wheelGoal && anim ? wheelGoal : view;
+      wheelGoal = zoomAbout(base, p.x, p.y, Math.exp(-Math.max(-300, Math.min(300, e.deltaY * px)) * 0.0022));
+      if (!anim) easeToWheelGoal();
+      return;
+    }
+    stopAnim(); wheelGoal = null;
+    wheelBusy = true;
+    if (e.ctrlKey) view = zoomAbout(view, p.x, p.y, Math.exp(-e.deltaY * px * 0.01));   // trackpad pinch
     else { const m = view.w / stageSize.W; view = clampView({ x: view.x + e.deltaX * px * m, y: view.y + e.deltaY * px * m, w: view.w }); }
     requestDraw();
     commitSoon();
   }, { passive: false });
   window.addEventListener("resize", () => { if (state.tab === "map" && geo) { fitMap(); renderMarkers(); } });
+}
+
+// Mouse-wheel zoom: close a share of the gap each frame. x and w move together, so the spot under
+// the cursor stays put the whole way.
+let wheelGoal = null;
+function easeToWheelGoal() {
+  clearTimeout(commitT);
+  let last = performance.now();
+  const step = (now) => {
+    if (!wheelGoal) { anim = null; return; }
+    const k = 1 - Math.pow(1 - 0.28, Math.min(50, now - last) / 16.7); last = now;
+    view = { x: view.x + (wheelGoal.x - view.x) * k, y: view.y + (wheelGoal.y - view.y) * k, w: view.w + (wheelGoal.w - view.w) * k, h: view.h + (wheelGoal.h - view.h) * k };
+    draw();
+    if (Math.abs(view.w - wheelGoal.w) / wheelGoal.w > 0.002 || Math.abs(view.x - wheelGoal.x) * stageSize.W / view.w > 0.5) anim = requestAnimationFrame(step);
+    else { view = wheelGoal; wheelGoal = null; anim = null; draw(); commit(); }
+  };
+  anim = requestAnimationFrame(step);
 }
 
 function zoomBy(f) { if (view) flyTo(zoomAbout(view, stageSize.W / 2, stageSize.H * 0.42, f), 280); }
@@ -1116,7 +1176,10 @@ function toggleLocate() {
     }
     first = false;
     $("#locBtn").classList.add("on");
-    renderMarkers(); if (!state.sel) renderDrawer();
+    const dot = overlayItems.find((it) => it.kind === "me");
+    if (dot && state.me_pos) { dot.x = state.me_pos.x; dot.y = state.me_pos.y; if (!mapBusy()) placeOverlay(); }
+    else if (!mapBusy()) renderMarkers();
+    if (!state.sel && !mapBusy()) renderDrawer();
   }, () => { toast("Couldn't get your location — check location permissions"); state.watching = false; }, { enableHighAccuracy: true, maximumAge: 10000 });
 }
 
@@ -1214,7 +1277,7 @@ function renderFamily() {
     return { m, now, ever: now + pastTriedFor(m.name).length, stamps: stampsFor(m).size };
   }).sort((a, b) => b.now - a.now || b.ever - a.ever);
   const fam = tabTotals(tabLines());
-  if (!ms.length && !visits().length) return `<div class="empty"><div class="e">${icon("family")}</div><p>No one has checked in yet.<br/>Text this site's link to the family — everyone picks their name on their own phone.</p></div>`;
+  if (!ms.length && !visits().length) return `<div class="empty"><div class="e">${icon("family")}</div><p>No one has checked in yet.<br/>Text this site's link to the family with ${state.group ? `your group name (<b>${esc(state.group.name)}</b>) and password` : "your group name and password"}. Everyone joins the group and picks their name on their own phone.</p></div>`;
 
   const rated = D().drinks.map((d) => {
     const rs = familyOn(d.id).map((x) => x.it.rating).filter(Boolean);
@@ -1601,43 +1664,76 @@ function closeSheet() { $("#sheet").hidden = true; $("#sheet").dataset.sticky = 
 const sheetIsSticky = () => $("#sheet").dataset.sticky === "1";
 function toast(msg) { const t = $("#toast"); t.textContent = msg; t.hidden = false; clearTimeout(toast._t); toast._t = setTimeout(() => (t.hidden = true), 2600); }
 
-function joinSheet() {
-  let emoji = state.me?.emoji || "@" + AVATARS[0][0];
-  const existing = members();
+function setGroup(g) {
+  const changed = (g?.id || null) !== (state.group?.id || null);
+  state.group = g; ls.set(LS.group, g);
+  if (changed) { state.me = null; ls.set(LS.me, null); ls.set(LS.cache, null); admin.prompt = admin.prompts = null; }
+}
+
+// Groups keep each family's check-ins private: same name + password on every phone in the group.
+function groupSheet(mode = "join") {
+  const legacy = D()?.legacyData;
   openSheet(`
-    <h2>Who's sipping?</h2>
-    <p class="muted">Pick your name so your check-ins show up for the whole family.</p>
-    ${existing.length ? `<div class="member-list">${existing.map((m) => `<button class="btn" data-pick="${esc(m.name)}" data-emoji="${esc(m.emoji || "")}">${avatar(m.emoji)} ${esc(m.name)}</button>`).join("")}</div><p class="muted" style="margin-top:14px">…or add yourself:</p>` : ""}
-    <label class="field"><span>Your name</span><input id="joinName" maxlength="24" placeholder="e.g. Mom, Jake, Grandpa" value="${esc(state.me?.name || "")}" /></label>
-    <div class="field"><span>Pick a badge</span><div class="av-pick">${AVATARS.map(([k]) => `<button type="button" data-emo="@${k}" aria-label="${k}" class="${"@" + k === emoji ? "on" : ""}">${avatar("@" + k)}</button>`).join("")}</div></div>
-    ${D()?.requiresCode ? `<label class="field"><span>Family code</span><input id="joinCode" autocomplete="off" value="${esc(state.code)}" placeholder="Ask whoever set up the site" /></label>` : ""}
-    <button class="btn accent block" id="joinGo">Save</button>
-    ${state.me ? `<button class="btn ghost block" id="logout" style="margin-top:6px">Switch person on this phone</button>` : ""}
+    <h2>${mode === "join" ? "Join your group" : "Start a group"}</h2>
+    <p class="muted">Each family or friend group gets its own check-ins, ratings, passports and tab. Only people with your group's name and password can see them. Everyone sees the same park menus.</p>
+    <div class="seg" style="margin:10px 0 14px"><button class="${mode === "join" ? "on" : ""}" data-gmode="join">Join a group</button><button class="${mode === "create" ? "on" : ""}" data-gmode="create">Start a group</button></div>
+    <label class="field"><span>Group name</span><input id="gName" maxlength="40" autocomplete="username" placeholder="e.g. The Smith Family" /></label>
+    <label class="field"><span>Group password</span><input id="gPass" type="password" maxlength="80" autocomplete="${mode === "join" ? "current-password" : "new-password"}" placeholder="${mode === "join" ? "Ask whoever started the group" : "At least 4 characters"}" /></label>
+    ${mode === "create" ? `<p class="muted" style="font-size:.84rem">Text the group name and password to your family so they can join on their own phones.</p>` : ""}
+    ${mode === "create" && legacy ? `<label class="check-field"><input type="checkbox" id="gLegacy" /> <span>Move the check-ins saved before groups existed into this group (needs the menu password)</span></label>
+      <label class="field" id="gLegacyPass" hidden><span>Menu password</span><input id="gRcode" type="password" autocomplete="off" value="${esc(ls.get(LS.rcode, ""))}" /></label>` : ""}
+    <button class="btn accent block" id="gGo">${mode === "join" ? "Join" : "Start the group"}</button>
+    ${state.group ? `<button class="btn ghost block" id="gStay" style="margin-top:6px">Stay in ${esc(state.group.name)}</button>` : `<button class="btn ghost block" id="gLater" style="margin-top:6px">Just browse the menus for now</button>`}
   `, (el) => {
-    const saveCode = () => { const c = $("#joinCode")?.value.trim(); if (c != null) { state.code = c; ls.set(LS.code, c); } };
-    el.querySelectorAll("[data-emo]").forEach((b) => b.onclick = () => { emoji = b.dataset.emo; el.querySelectorAll("[data-emo]").forEach((x) => x.classList.toggle("on", x === b)); });
-    el.querySelectorAll("[data-pick]").forEach((b) => b.onclick = () => {
-      saveCode(); state.me = { name: b.dataset.pick, emoji: b.dataset.emoji }; ls.set(LS.me, state.me);
-      closeSheet(); render(); toast(`Welcome back, ${state.me.name}!`);
-    });
-    $("#logout", el)?.addEventListener("click", () => { state.me = null; ls.set(LS.me, null); closeSheet(); render(); });
-    $("#joinGo", el).onclick = async () => {
-      const name = $("#joinName").value.trim();
-      if (!name) return toast("Type your name first");
-      saveCode();
-      try { await api("profile", { method: "POST", body: { member: name, emoji } }); state.me = { name, emoji }; ls.set(LS.me, state.me); closeSheet(); await load(); toast(`Hi ${name}! Tap a pavilion to start.`); }
-      catch (e) { toast(e.message); }
+    el.querySelectorAll("[data-gmode]").forEach((b) => b.onclick = () => groupSheet(b.dataset.gmode));
+    $("#gLegacy", el)?.addEventListener("change", (e) => { $("#gLegacyPass", el).hidden = !e.target.checked; });
+    $("#gStay", el)?.addEventListener("click", closeSheet);
+    $("#gLater", el)?.addEventListener("click", closeSheet);
+    $("#gPass", el).addEventListener("keydown", (e) => { if (e.key === "Enter") $("#gGo", el).click(); });
+    $("#gGo", el).onclick = async (ev) => {
+      const name = $("#gName", el).value.trim(), password = $("#gPass", el).value;
+      if (!name || !password) return toast("Enter the group name and password");
+      const claimLegacy = !!$("#gLegacy", el)?.checked;
+      const rcode = $("#gRcode", el)?.value.trim() || "";
+      ev.target.disabled = true;
+      try {
+        const out = await api(`group/${mode}`, { method: "POST", body: { name, password, claimLegacy }, headers: claimLegacy ? { "x-refresh-code": rcode } : {} });
+        setGroup({ ...out.group, token: out.token });
+        if (claimLegacy) ls.set(LS.rcode, rcode);
+        closeSheet(); await load();
+        toast(mode === "join" ? `Joined ${out.group.name}` : out.moved ? `Started ${out.group.name} with your earlier check-ins` : `Started ${out.group.name}`);
+        joinSheet();
+      } catch (e) { ev.target.disabled = false; toast(e.message); }
     };
   });
 }
 
-function askForCode() {
-  openSheet(`<h2>Family code</h2><p class="muted">Enter the family code to save changes.</p>
-    <label class="field"><span>Code</span><input id="codeIn" autocomplete="off" value="${esc(state.code)}" /></label>
-    <button class="btn accent block" id="codeGo">Unlock</button>`, (el) => {
-    $("#codeGo", el).onclick = async () => {
-      state.code = $("#codeIn").value.trim(); ls.set(LS.code, state.code);
-      try { await api("verify", { method: "POST", body: {} }); closeSheet(); toast("Unlocked"); } catch {}
+function joinSheet() {
+  if (!state.group) return groupSheet();
+  let emoji = state.me?.emoji || "@" + AVATARS[0][0];
+  const existing = members();
+  openSheet(`
+    <h2>Who's sipping?</h2>
+    <p class="muted">Pick your name so your check-ins show up for everyone in <b>${esc(state.group.name)}</b>.</p>
+    ${existing.length ? `<div class="member-list">${existing.map((m) => `<button class="btn" data-pick="${esc(m.name)}" data-emoji="${esc(m.emoji || "")}">${avatar(m.emoji)} ${esc(m.name)}</button>`).join("")}</div><p class="muted" style="margin-top:14px">…or add yourself:</p>` : ""}
+    <label class="field"><span>Your name</span><input id="joinName" maxlength="24" placeholder="e.g. Mom, Jake, Grandpa" value="${esc(state.me?.name || "")}" /></label>
+    <div class="field"><span>Pick a badge</span><div class="av-pick">${AVATARS.map(([k]) => `<button type="button" data-emo="@${k}" aria-label="${k}" class="${"@" + k === emoji ? "on" : ""}">${avatar("@" + k)}</button>`).join("")}</div></div>
+    <button class="btn accent block" id="joinGo">Save</button>
+    ${state.me ? `<button class="btn ghost block" id="logout" style="margin-top:6px">Switch person on this phone</button>` : ""}
+    <button class="btn ghost block" id="leaveGroup" style="margin-top:6px">${icon("family")}Switch group (now: ${esc(state.group.name)})</button>
+  `, (el) => {
+    el.querySelectorAll("[data-emo]").forEach((b) => b.onclick = () => { emoji = b.dataset.emo; el.querySelectorAll("[data-emo]").forEach((x) => x.classList.toggle("on", x === b)); });
+    el.querySelectorAll("[data-pick]").forEach((b) => b.onclick = () => {
+      state.me = { name: b.dataset.pick, emoji: b.dataset.emoji }; ls.set(LS.me, state.me);
+      closeSheet(); render(); toast(`Welcome back, ${state.me.name}!`);
+    });
+    $("#logout", el)?.addEventListener("click", () => { state.me = null; ls.set(LS.me, null); closeSheet(); render(); });
+    $("#leaveGroup", el).addEventListener("click", () => groupSheet());
+    $("#joinGo", el).onclick = async () => {
+      const name = $("#joinName").value.trim();
+      if (!name) return toast("Type your name first");
+      try { await api("profile", { method: "POST", body: { member: name, emoji } }); state.me = { name, emoji }; ls.set(LS.me, state.me); closeSheet(); await load(); toast(`Hi ${name}! Tap a pavilion to start.`); }
+      catch (e) { toast(e.message); }
     };
   });
 }
@@ -1703,7 +1799,7 @@ function moreSheet(d) {
 
 // Settings: menu status, manual update via claude.ai (no API key), optional API refresh.
 // admin.park: which park the prompt / upload / research is for (defaults to the one on screen).
-const admin = { code: null, prompt: null, prompts: null, text: null, park: null };
+const admin = { code: ls.get(LS.rcode, null), prompt: null, prompts: null, text: null, park: null };
 
 function infoSheet() {
   const { festival: f, nextFestival: nf, refresh } = D();
@@ -1732,7 +1828,10 @@ function infoSheet() {
     ${src ? `<details class="srcs"><summary>Sources (${(menu.sources || []).length})</summary>${src}</details>` : ""}
 
     <p class="group-label">${icon("refresh")}Update the menu</p>
-    ${unlocked ? `
+    <div class="how-update"><b>Menu out of date, or a drink missing?</b> This is how you change it: copy the prompt below into Claude, let it look up today's menu, then upload its reply here. It updates the ${esc(PK(ap).short)} map for your group only, so you can do it any time.</div>
+    ${!state.group ? `
+      <p class="muted" style="font-size:.88rem">Join or start a group first; menu updates are saved for your group.</p>
+      <button class="btn accent block" id="toGroup">${icon("family")}Join or start a group</button>` : !unlocked ? `<p class="muted">Loading the prompt…</p>` : `
       <ol class="steps">
         <li><b>Copy the ${esc(PK(ap).short)} prompt</b><p>It already knows today's date and every ${epcot ? "map spot" : "bar, restaurant and stand"} and field the app needs. Each park has its own prompt: pick the park above.</p>
           <div class="btn-row"><button class="btn accent" id="copyPrompt">${icon("copy")}Copy prompt</button></div>
@@ -1744,12 +1843,9 @@ function infoSheet() {
           <textarea class="mono" id="importText" placeholder="…or paste Claude's reply here" style="min-height:90px">${esc(admin.text || "")}</textarea>
           <div class="btn-row" style="margin-top:8px"><button class="btn primary" id="checkImport">${icon("check")}Check it</button></div>
           <div id="importPreview" style="margin-top:12px"></div></li>
-      </ol>` : `
-      <p class="muted" style="font-size:.88rem">Get a ready-made prompt for claude.ai, then upload its reply to update the map for everyone. No API key needed.</p>
-      <label class="field"><span>Password</span><input id="adminCode" type="password" autocomplete="off" value="${esc(ls.get(LS.rcode, ""))}" placeholder="Menu password" /></label>
-      <button class="btn accent block" id="unlock">${icon("lock")}Unlock</button>`}
+      </ol>`}
 
-    ${unlocked ? `
+    ${state.group ? `
       <p class="group-label">${icon("ticket")}Start a new visit</p>
       <p class="muted" style="font-size:.86rem">Saves this visit — everyone's tried drinks, ratings, notes and the top 3 family favorites — to the Family and Passport history, then clears check-ins so the whole family starts fresh. Wishlists carry over.</p>
       <label class="field"><span>Name this visit</span><input id="visitName" maxlength="60" value="${esc(suggestVisitName())}" /></label>
@@ -1757,25 +1853,23 @@ function infoSheet() {
 
     ${st.enabled ? `
       <p class="group-label">${icon("bolt")}Automatic research</p>
-      <p class="muted" style="font-size:.84rem">${st.auto ? `On — re-checks EPCOT every ${st.everyDays} days (plus the day a festival starts or ends) and the other parks every 3 weeks.` : "Uses the API key set in Netlify. Only runs when you tap the button."}</p>
-      ${unlocked ? `<button class="btn block" id="refreshNow" ${busy ? "disabled" : ""}>${busy ? "Updating… (takes a few minutes)" : `${icon("refresh")}Research ${esc(PK(ap).short)} with the API now`}</button>` : `<p class="muted" style="font-size:.8rem">Unlock above to use it.</p>`}` : ""}
-    <p class="muted" style="font-size:.78rem;margin-top:14px">Prices can change at the booth — if something's off, fix it from the drink's ••• menu or add it with ＋.</p>
+      <p class="muted" style="font-size:.84rem">${st.auto ? `On — re-checks EPCOT every ${st.everyDays} days (plus the day a festival starts or ends) and the other parks every 3 weeks.` : "Uses the API key set in Netlify. Only runs when you tap the button."} Updates the menu for every group, so it needs the site owner's menu password.</p>
+      ${admin.code ? `<button class="btn block" id="refreshNow" ${busy ? "disabled" : ""}>${busy ? "Updating… (takes a few minutes)" : `${icon("refresh")}Research ${esc(PK(ap).short)} with the API now`}</button>` : `
+      <label class="field"><span>Menu password</span><input id="adminCode" type="password" autocomplete="off" placeholder="Site owner only" /></label>
+      <button class="btn block" id="unlock">${icon("lock")}Unlock</button>`}` : ""}
+    <p class="muted" style="font-size:.78rem;margin-top:14px">To change the menu, use the Claude prompt above. Prices can change at the booth: fix one drink from its ••• menu, or add a missing one with ＋.</p>
   `, (el) => {
-    const unlock = async (code, quiet) => {
-      try {
-        const out = await api("unlock", { method: "POST", body: {}, headers: { "x-refresh-code": code } });
-        admin.code = code; admin.prompt = out.prompt; admin.prompts = out.prompts || null; ls.set(LS.rcode, code);
-        $("#toast").hidden = true;
-        infoSheet();
-      } catch (e) { if (!quiet) toast(e.message); }
-    };
+    // Any group can get the prompts; the API research button needs the owner's menu password.
+    if (state.group && !unlocked) api("unlock", { method: "POST", body: {} })
+      .then((out) => { admin.prompt = out.prompt; admin.prompts = out.prompts || null; if (!$("#sheet").hidden && $("#sheetBody .how-update")) infoSheet(); })
+      .catch((e) => toast(e.message));
+    $("#toGroup", el)?.addEventListener("click", () => groupSheet());
     $("#unlock", el)?.addEventListener("click", () => {
       const code = $("#adminCode", el).value.trim();
       if (!code) return toast("Enter the password");
-      unlock(code);
+      admin.code = code; ls.set(LS.rcode, code); infoSheet();
     });
     $("#adminCode", el)?.addEventListener("keydown", (e) => { if (e.key === "Enter") $("#unlock", el).click(); });
-    if (!unlocked && ls.get(LS.rcode, "")) unlock(ls.get(LS.rcode, ""), true);
 
     el.querySelectorAll("[data-apark]").forEach((b) => b.addEventListener("click", () => { admin.park = b.dataset.apark; admin.text = null; infoSheet(); }));
     $("#copyPrompt", el)?.addEventListener("click", async () => {
@@ -1795,7 +1889,7 @@ function infoSheet() {
     drop?.addEventListener("dragleave", () => drop.classList.remove("over"));
     drop?.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); readFile(e.dataTransfer.files[0]); });
 
-    const send = (dryRun) => api("import", { method: "POST", body: { text: admin.text, dryRun, park: ap, member: state.me?.name }, headers: { "x-refresh-code": admin.code } });
+    const send = (dryRun) => api("import", { method: "POST", body: { text: admin.text, dryRun, park: ap, member: state.me?.name } });
     const check = async () => {
       admin.text = $("#importText", el).value;
       if (!admin.text.trim()) return toast("Upload a file or paste Claude's reply first");
@@ -1811,7 +1905,7 @@ function infoSheet() {
             await send(false);
             admin.text = null;
             closeSheet(); mapBuiltFor = null; await load();
-            toast("Menu updated for everyone");
+            toast(`Menu updated for ${state.group?.name || "your group"}`);
           } catch (e) { ev.target.disabled = false; toast(e.message); }
         });
       } catch (e) { box.innerHTML = ""; toast(e.message); }
@@ -1823,7 +1917,7 @@ function infoSheet() {
       if (!b.dataset.armed) { b.dataset.armed = "1"; b.innerHTML = `${icon("alert")}Tap again to save &amp; clear everyone's check-ins`; b.classList.add("armed"); setTimeout(() => { if (b.isConnected) { delete b.dataset.armed; b.classList.remove("armed"); b.innerHTML = `${icon("refresh")}Save &amp; start a new visit`; } }, 5000); return; }
       b.disabled = true;
       try {
-        const out = await api("visit/new", { method: "POST", body: { name: $("#visitName", el).value, member: state.me?.name }, headers: { "x-refresh-code": admin.code } });
+        const out = await api("visit/new", { method: "POST", body: { name: $("#visitName", el).value, member: state.me?.name } });
         closeSheet(); await load();
         toast(`Saved "${out.visit.name}" (${out.visit.tried} drinks). Fresh start!`);
       } catch (e) { b.disabled = false; toast(e.message); }
@@ -1831,7 +1925,7 @@ function infoSheet() {
 
     $("#refreshNow", el)?.addEventListener("click", async () => {
       try { await api("refresh", { method: "POST", body: { member: state.me?.name, jobs: epcot ? ["festival", "yearround"] : [`park:${ap}`] }, headers: { "x-refresh-code": admin.code } }); toast("Researching the latest menus… check back in a few minutes"); closeSheet(); setTimeout(() => load({ quiet: true }), 3000); }
-      catch (e) { toast(e.message); }
+      catch (e) { if (/password/i.test(e.message)) { admin.code = null; ls.set(LS.rcode, null); } toast(e.message); }
     });
   });
 }
@@ -2061,4 +2155,4 @@ if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").cat
 
 const cached = ls.get(LS.cache);
 if (cached) { state.data = cached; render(); }
-load().then(() => { if (!state.me && D()) joinSheet(); });
+load().then(() => { if (!D()) return; if (!state.group) groupSheet(); else if (!state.me) joinSheet(); });

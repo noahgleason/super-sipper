@@ -1,19 +1,24 @@
 // Main API for Epcot Sips (all four Walt Disney World theme parks). Shared family data + the auto-refreshed menu live in Netlify Blobs.
 //
-//   GET    /api/state            menus for every park (EPCOT festival + year-round, MK/HS/AK) + family check-ins + refresh status
+//   GET    /api/state            menus for every park (EPCOT festival + year-round, MK/HS/AK) + your group's check-ins + refresh status
+//   POST   /api/group/create     start a group (name + password) → token. claimLegacy + x-refresh-code moves pre-groups data in
+//   POST   /api/group/join       sign in to a group (name + password) → token
+//
+// Everything below except refresh needs x-group-token and only touches that group's data.
+// unlock/import let any group update its own menu by running the claude.ai prompt: the upload is
+// saved for that group only. Shared menus come from the API refresh (menu password).
 //   POST   /api/profile          create/update a family member
 //   POST   /api/checkin          tried / rating / wishlist / note for one drink
 //   POST   /api/drinks           add a drink the menu is missing
 //   DELETE /api/drinks/:id       remove a family-added drink
 //   POST   /api/status           mark a drink sold out today (clears itself tomorrow)
 //   POST   /api/refresh          re-research the menu now
-//   POST   /api/verify           check the family code
 //   POST   /api/unlock           check the refresh password → a claude.ai prompt per park for manual updates
 //   POST   /api/import           preview (dryRun) or save a menu pasted back from claude.ai (body.park picks the park)
 //   POST   /api/tab              set how many of a drink the family bought (per size) this visit
 //   POST   /api/visit/new        archive this visit (tried drinks, ratings, top-3 favorites), then start fresh
 //
-// Optional env vars: FAMILY_CODE (passcode for changes), EPCOT_SIPS_CLAUDE_KEY (your own Anthropic key;
+// Optional env vars: EPCOT_SIPS_CLAUDE_KEY (your own Anthropic key;
 // enables "Refresh now"), REFRESH_CODE (password for "Refresh now"), AUTO_REFRESH=on (also refresh on a schedule), ANTHROPIC_MODEL, REFRESH_DAYS.
 
 import { COUNTRIES, COUNTRY_IDS, RING, TYPES } from "../../data/places.mjs";
@@ -22,16 +27,46 @@ import {
   store, readMenus, flatten, festivalId, todayET, dueJobs, triggerRefresh, readStatus, REFRESH_DAYS, daysBetween, claudeKey, autoRefreshOn, markFirstSeen,
 } from "../lib/menu.mjs";
 import { buildPrompt, buildParkPrompt, parseImport } from "../lib/manual.mjs";
+import { groupId, groupKey, makeGroup, passwordMatches, issueToken, groupFromRequest, legacyKeys, claimLegacy } from "../lib/groups.mjs";
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
 const clean = (v, max = 200) => String(v ?? "").replace(/[\u0000-\u001f]/g, " ").trim().slice(0, max);
 const memberKey = (name) => `member/${encodeURIComponent(clean(name, 24).toLowerCase())}`;
 
-function authorized(req) {
-  const code = process.env.FAMILY_CODE;
-  if (!code) return true;
-  return (req.headers.get("x-family-code") || "").trim().toLowerCase() === code.trim().toLowerCase();
+// The store, seen from inside one group: keys are read and written under g/<id>/.
+function scoped(s, gid) {
+  const k = (key) => groupKey(gid, key);
+  const base = k("");
+  return {
+    get: (key, o) => s.get(k(key), o),
+    set: (key, v) => s.set(k(key), v),
+    setJSON: (key, v) => s.setJSON(k(key), v),
+    delete: (key) => s.delete(k(key)),
+    list: async ({ prefix }) => {
+      const r = await s.list({ prefix: k(prefix) });
+      return { blobs: r.blobs.map((b) => ({ ...b, key: b.key.slice(base.length) })) };
+    },
+  };
+}
+const EMPTY = { list: async () => ({ blobs: [] }), get: async () => null };
+
+// A group sees the shared menus, except where it uploaded a newer one itself.
+const newer = (mine, shared) => (mine?.checkedAt && (!shared?.checkedAt || mine.checkedAt > shared.checkedAt) ? mine : shared);
+async function menusFor(root, gs) {
+  const shared = await readMenus(root);
+  if (gs === EMPTY) return { shared, menus: shared };
+  const [fest, yr, ...others] = await Promise.all([
+    gs.get("menu/festival", { type: "json" }), gs.get("menu/yearround", { type: "json" }),
+    ...OTHER_PARK_IDS.map((id) => gs.get(`menu/park/${id}`, { type: "json" })),
+  ]);
+  return {
+    shared,
+    menus: {
+      fest: newer(fest, shared.fest), yr: newer(yr, shared.yr),
+      parks: Object.fromEntries(OTHER_PARK_IDS.map((id, i) => [id, newer(others[i], shared.parks[id])])),
+    },
+  };
 }
 
 // Separate password for starting a (paid) menu refresh. Kept in Netlify, never in the repo.
@@ -47,19 +82,22 @@ async function listJSON(s, prefix) {
   return rows.filter(Boolean);
 }
 
-async function getState(req) {
+async function getState(req, group) {
   const s = store();
+  const gs = group ? scoped(s, group.id) : EMPTY;   // signed out: the menus only, nobody's check-ins
   const today = todayET();
-  const [menus, custom, statuses, members, firstSeen, refresh, visit, visits, tab] = await Promise.all([
-    readMenus(s), listJSON(s, "custom/"), listJSON(s, "status/"), listJSON(s, "member/"),
-    s.get("menu/firstseen", { type: "json" }), readStatus(s),
-    s.get("config/visit", { type: "json" }), listJSON(s, "visits/"), listJSON(s, "tab/"),
+  const [{ menus, shared }, custom, statuses, members, firstSeen, sharedStatus, groupStatus, visit, visits, tab, legacy] = await Promise.all([
+    menusFor(s, gs), listJSON(gs, "custom/"), listJSON(gs, "status/"), listJSON(gs, "member/"),
+    s.get("menu/firstseen", { type: "json" }), readStatus(s), gs.get("refresh/status", { type: "json" }),
+    gs.get("config/visit", { type: "json" }), listJSON(gs, "visits/"), listJSON(gs, "tab/"),
+    group ? [] : legacyKeys(s),
   ]);
   const { fest, yr, parks } = menus;
   const fid = festivalId(fest.festival);
 
   // Self-healing: if the scheduled check hasn't refreshed an overdue menu, start it now.
-  const due = dueJobs(menus);
+  const refresh = groupStatus && (groupStatus.finishedAt || "") > (sharedStatus.finishedAt || sharedStatus.startedAt || "") ? groupStatus : sharedStatus;
+  const due = dueJobs(shared);
   let autoTrigger = null;
   if (due.jobs.length && autoRefreshOn()) {
     autoTrigger = await triggerRefresh({ siteUrl: new URL(req.url).origin, ...due }).catch((e) => ({ started: false, why: e.message }));
@@ -107,7 +145,8 @@ async function getState(req) {
     visit: visit || { startedAt: null },
     tab: Object.fromEntries(tab.map((t) => [t.drinkId, t])),
     visits: visits.sort((a, b) => String(b.endedAt).localeCompare(String(a.endedAt))),
-    requiresCode: !!process.env.FAMILY_CODE,
+    group: group ? { id: group.id, name: group.name } : null,
+    legacyData: legacy.length > 0,   // data from before groups is waiting to be claimed
   };
 }
 
@@ -123,12 +162,43 @@ export default async (req) => {
   const method = req.method.toUpperCase();
 
   try {
-    if (method === "GET" && path === "state") return json(await getState(req));
-    if (method !== "GET" && !authorized(req)) return json({ error: "Wrong or missing family code" }, 401);
-    if (method === "POST" && path === "verify") return json({ ok: true });
+    const root = store();
+    const group = await groupFromRequest(root, req);
+    if (method === "GET" && path === "state") return json(await getState(req, group));
 
     const body = method === "POST" ? await req.json().catch(() => ({})) : {};
-    const s = store();
+
+    if (method === "POST" && (path === "group/create" || path === "group/join")) {
+      const name = clean(body.name, 40);
+      const password = String(body.password ?? "").trim();
+      const gid = groupId(name);
+      if (!gid) return json({ error: "Give your group a name" }, 400);
+      const existing = await root.get(`group/${gid}`, { type: "json" });
+      if (path === "group/join") {
+        if (!existing || !passwordMatches(existing, password)) return json({ error: "That group name and password don't match" }, 400);
+        return json({ ok: true, group: { id: existing.id, name: existing.name }, token: await issueToken(root, existing) });
+      }
+      if (password.length < 4) return json({ error: "Use a password of at least 4 characters" }, 400);
+      if (existing) return json({ error: "That group name is taken. Pick another, or join it with its password." }, 409);
+      if (body.claimLegacy && !refreshAllowed(req)) return json({ error: "Wrong menu password, so the earlier check-ins weren't moved" }, 400);
+      const g = makeGroup(name, password);
+      await root.setJSON(`group/${gid}`, g);
+      const moved = body.claimLegacy ? await claimLegacy(root, gid) : 0;
+      return json({ ok: true, group: { id: g.id, name: g.name }, token: await issueToken(root, g), moved });
+    }
+
+    // The paid API refresh updates the shared menus, so it's guarded by the menu password instead.
+    if (method === "POST" && path === "refresh") {
+      if (!refreshAllowed(req)) return json({ error: "Wrong refresh password" }, 403);
+      const allowed = ["festival", "yearround", ...OTHER_PARK_IDS.map((id) => `park:${id}`)];
+      const jobs = Array.isArray(body.jobs) ? body.jobs.filter((j) => allowed.includes(j)) : ["festival", "yearround"];
+      const out = await triggerRefresh({ siteUrl: url.origin, jobs, reason: `requested by ${clean(body.member, 24) || "someone"}`, manual: true });
+      return json(out, out.started ? 200 : 409);
+    }
+
+    if (!group) return json({ error: "Join or create a group first" }, 401);
+    const s = scoped(root, group.id);
+    const menus = () => menusFor(root, s).then((m) => m.menus);
 
     if (method === "POST" && path === "profile") {
       const name = clean(body.member, 24);
@@ -182,7 +252,7 @@ export default async (req) => {
     if (method === "POST" && path === "drinks") {
       const name = clean(body.name, 90);
       if (!name) return json({ error: "Drink name is required" }, 400);
-      const { fest } = await readMenus(s);
+      const { fest } = await menus();
       const park = PARKS[body.park] ? body.park : "epcot";
       const country = park === "epcot" && COUNTRY_IDS.includes(body.country) ? body.country : "park";
       const anchor = ALL_ANCHORS[body.anchor]?.park === park ? body.anchor : null;
@@ -220,8 +290,7 @@ export default async (req) => {
     }
 
     if (method === "POST" && path === "unlock") {
-      if (!refreshAllowed(req)) return json({ error: "Wrong password" }, 403);
-      const { fest } = await readMenus(s);
+      const { fest } = await menus();
       const today = todayET();
       const prompts = { epcot: buildPrompt({ today, current: fest.festival?.name ? `${fest.festival.name} ${fest.festival.year || ""}`.trim() : "" }) };
       for (const id of OTHER_PARK_IDS) prompts[id] = buildParkPrompt({ today, park: id });
@@ -229,7 +298,6 @@ export default async (req) => {
     }
 
     if (method === "POST" && path === "import") {
-      if (!refreshAllowed(req)) return json({ error: "Wrong password" }, 403);
       if (String(body.text || "").length > 2_000_000) return json({ error: "That file is too big (2 MB max)." }, 413);
       const park = PARKS[body.park] ? body.park : "epcot";
       const parsed = parseImport(body.text, park);
@@ -239,7 +307,7 @@ export default async (req) => {
         const now = new Date().toISOString();
         const menu = { booths: parsed.park.booths, sources: parsed.sources, checkedAt: now, origin: "manual" };
         await s.setJSON(`menu/park/${park}`, menu);
-        await markFirstSeen(s, flatten(menu.booths, park), { baseline: true });
+        await markFirstSeen(root, flatten(menu.booths, park), { baseline: true });
         await s.setJSON("refresh/status", { state: "ok", startedAt: now, finishedAt: now, jobs: [], reason: `uploaded by ${clean(body.member, 24) || "someone"}`, message: `Manual update · ${PARKS[park].short}: ${parsed.park.drinks} drinks`, manual: true });
         return json({ ok: true, saved: true, preview });
       }
@@ -254,17 +322,17 @@ export default async (req) => {
       const who = clean(body.member, 24) || "someone";
       const saved = [];
       if (parsed.festival) {
-        const { fest: prevFest } = await readMenus(s);
+        const { fest: prevFest } = await menus();
         const next = { festival: parsed.festival.festival, nextFestival: parsed.festival.nextFestival, booths: parsed.festival.booths, sources: parsed.sources, checkedAt: now, origin: "manual" };
         await s.setJSON("menu/festival-previous", prevFest);
         await s.setJSON("menu/festival", next);
-        await markFirstSeen(s, flatten(next.booths, festivalId(next.festival)));
+        await markFirstSeen(root, flatten(next.booths, festivalId(next.festival)));
         saved.push(`festival: ${next.festival.name || "none"} — ${parsed.festival.drinks} drinks`);
       }
       if (parsed.yearRound) {
         const yr = { booths: parsed.yearRound.booths, sources: parsed.sources, checkedAt: now, origin: "manual" };
         await s.setJSON("menu/yearround", yr);
-        await markFirstSeen(s, flatten(yr.booths, "yr"));
+        await markFirstSeen(root, flatten(yr.booths, "yr"));
         saved.push(`year-round: ${parsed.yearRound.drinks} drinks`);
       }
       await s.setJSON("refresh/status", { state: "ok", startedAt: now, finishedAt: now, jobs: [], reason: `uploaded by ${who}`, message: `Manual update · ${saved.join(" · ")}`, manual: true });
@@ -282,8 +350,7 @@ export default async (req) => {
     }
 
     if (method === "POST" && path === "visit/new") {
-      if (!refreshAllowed(req)) return json({ error: "Wrong password" }, 403);
-      const st = await getState(req);
+      const st = await getState(req, group);
       const byId = Object.fromEntries(st.drinks.map((d) => [d.id, d]));
       const festName = st.festival?.name ? `${st.festival.name.replace(/^EPCOT\s+(International\s+)?/i, "")} ${st.festival.year || ""}`.trim() : "Year-round";
       const resolve = (id, it) => {
@@ -343,14 +410,6 @@ export default async (req) => {
       for (const did of Object.keys(st.tab || {})) await s.delete(`tab/${encodeURIComponent(did)}`);
       await s.setJSON("config/visit", { startedAt: now });
       return json({ ok: true, visit: { id, name: visitRec.name, tried: triedCount, favorites } });
-    }
-
-    if (method === "POST" && path === "refresh") {
-      if (!refreshAllowed(req)) return json({ error: "Wrong refresh password" }, 403);
-      const allowed = ["festival", "yearround", ...OTHER_PARK_IDS.map((id) => `park:${id}`)];
-      const jobs = Array.isArray(body.jobs) ? body.jobs.filter((j) => allowed.includes(j)) : ["festival", "yearround"];
-      const out = await triggerRefresh({ siteUrl: url.origin, jobs, reason: `requested by ${clean(body.member, 24) || "someone"}`, manual: true });
-      return json(out, out.started ? 200 : 409);
     }
 
     return json({ error: "Not found" }, 404);
